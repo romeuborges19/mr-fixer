@@ -1,0 +1,12 @@
+[Unit]
+Description=mr-fixer GitLab MR review watcher daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/mr-fixer run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

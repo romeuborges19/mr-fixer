@@ -1,0 +1,5 @@
+/mr-fixer
+*.db
+*.db-wal
+*.db-shm
+.env
