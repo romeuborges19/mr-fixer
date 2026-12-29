@@ -3,63 +3,26 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
 
+	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 
 	"github.com/romeuborges19/mr-fixer/internal/domain"
 	"github.com/romeuborges19/mr-fixer/internal/ports"
 )
 
-const schemaSQL = `
-CREATE TABLE IF NOT EXISTS watched_mrs (
-	mr_key TEXT PRIMARY KEY,
-	host TEXT NOT NULL,
-	project_path TEXT NOT NULL,
-	iid INTEGER NOT NULL,
-	source_branch TEXT NOT NULL,
-	last_state TEXT NOT NULL,
-	last_head_sha TEXT NOT NULL,
-	fixer_agent_id TEXT NOT NULL DEFAULT '',
-	fixer_spawned_at TEXT,
-	updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS processed_notes (
-	mr_key TEXT NOT NULL,
-	note_id TEXT NOT NULL,
-	discussion_id TEXT NOT NULL,
-	processed_at TEXT NOT NULL,
-	PRIMARY KEY (mr_key, note_id)
-);
-
-CREATE TABLE IF NOT EXISTS reviewer_states (
-	mr_key TEXT NOT NULL,
-	username TEXT NOT NULL,
-	review_state TEXT NOT NULL,
-	updated_at TEXT NOT NULL,
-	PRIMARY KEY (mr_key, username)
-);
-
-CREATE TABLE IF NOT EXISTS dispatch_log (
-	id INTEGER PRIMARY KEY AUTOINCREMENT,
-	mr_key TEXT NOT NULL,
-	agent_id TEXT NOT NULL,
-	note_ids_json TEXT NOT NULL,
-	status TEXT NOT NULL,
-	error_text TEXT NOT NULL DEFAULT '',
-	created_at TEXT NOT NULL
-);
-`
-
-var migrations = []string{schemaSQL}
+//go:embed migrations/*.sql
+var migrationFiles embed.FS
 
 type Store struct {
 	db *sql.DB
@@ -109,29 +72,16 @@ func (s *Store) dsn(path string) (string, error) {
 }
 
 func (s *Store) migrate() error {
-	tx, err := s.db.Begin()
+	fsys, err := fs.Sub(migrationFiles, "migrations")
 	if err != nil {
-		return fmt.Errorf("begin migration: %w", err)
+		return fmt.Errorf("load migrations: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	var version int
-	if err := tx.QueryRow("PRAGMA user_version;").Scan(&version); err != nil {
-		return fmt.Errorf("read schema version: %w", err)
+	provider, err := goose.NewProvider(goose.DialectSQLite3, s.db, fsys, goose.WithDisableGlobalRegistry(true))
+	if err != nil {
+		return fmt.Errorf("prepare migrations: %w", err)
 	}
-	if version >= len(migrations) {
-		return nil
-	}
-	for i := version; i < len(migrations); i++ {
-		if _, err := tx.Exec(migrations[i]); err != nil {
-			return fmt.Errorf("apply migration %d: %w", i+1, err)
-		}
-	}
-	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d;", len(migrations))); err != nil {
-		return fmt.Errorf("set schema version: %w", err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit migration: %w", err)
+	if _, err := provider.Up(context.Background()); err != nil {
+		return fmt.Errorf("apply migrations: %w", err)
 	}
 	return nil
 }

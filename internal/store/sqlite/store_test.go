@@ -127,7 +127,11 @@ func TestMigrateUnversionedDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(schemaSQL); err != nil {
+	legacySchema, err := migrationFiles.ReadFile("migrations/00001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(string(legacySchema)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`INSERT INTO processed_notes VALUES ('k', 'n1', 'd1', 'now');`); err != nil {
@@ -143,11 +147,11 @@ func TestMigrateUnversionedDatabase(t *testing.T) {
 			t.Fatalf("open store: %v", err)
 		}
 		var version int
-		if err := st.db.QueryRow("PRAGMA user_version;").Scan(&version); err != nil {
+		if err := st.db.QueryRow("SELECT MAX(version_id) FROM goose_db_version;").Scan(&version); err != nil {
 			t.Fatal(err)
 		}
-		if version != len(migrations) {
-			t.Fatalf("user_version = %d", version)
+		if version != 1 {
+			t.Fatalf("goose version = %d", version)
 		}
 		processed, err := st.GetProcessedNoteIDs(ctx, "k")
 		if err != nil || !processed["n1"] {
