@@ -6,9 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
-	"regexp"
+	"maps"
 	"sort"
 	"strings"
 	"time"
@@ -28,9 +29,9 @@ const (
 	exitBlocked   = 9
 	exitStatusMis = 10
 	exitFinished  = 11
+	maxEventLine  = 16 * 1024 * 1024
+	maxBackoff    = 30 * time.Second
 )
-
-var invalidNameChars = regexp.MustCompile(`[^a-z0-9_-]+`)
 
 type Harness struct {
 	cfg    config.HerdrConfig
@@ -54,12 +55,12 @@ func (h *Harness) Name() string {
 }
 
 func (h *Harness) ListOpenWorkspaces(ctx context.Context) ([]domain.OpenWorkspace, error) {
-	out, _, err := h.runner.Run(ctx, "ls", "--json")
+	res, err := h.run(ctx, h.cfg.CommandTimeout, "ls", "--json")
 	if err != nil {
 		return nil, err
 	}
 	var resp lsResponse
-	if err := json.Unmarshal(out, &resp); err != nil {
+	if err := json.Unmarshal(res.Stdout, &resp); err != nil {
 		return nil, fmt.Errorf("decode hc ls: %w", err)
 	}
 
@@ -76,8 +77,7 @@ func (h *Harness) ListOpenWorkspaces(ctx context.Context) ([]domain.OpenWorkspac
 
 		detail, err := h.getRawTerminal(ctx, term.Address)
 		if err != nil {
-			h.logger.Debug("skipping terminal during workspace scan", "terminal", term.Address, "err", err)
-			continue
+			return nil, fmt.Errorf("scan workspaces: terminal %s: %w", term.Address, err)
 		}
 		if detail == nil || detail.State != "live" {
 			continue
@@ -97,53 +97,74 @@ func (h *Harness) ListOpenWorkspaces(ctx context.Context) ([]domain.OpenWorkspac
 		}
 		seen[dedupeKey] = true
 
-		meta := map[string]string{"terminal": detail.Address}
-		if spaceID != "" {
-			meta["herdr.space"] = spaceID
-		}
 		workspaces = append(workspaces, domain.OpenWorkspace{
 			WorkspaceID: spaceID,
 			CWD:         cwd,
-			Metadata:    meta,
 		})
 	}
 	return workspaces, nil
 }
 
 func (h *Harness) FindFixer(ctx context.Context, key domain.FixerKey) (*domain.AgentSession, error) {
-	out, _, err := h.runner.Run(ctx, "ls", "--json", "--label", labelRole+"="+roleFixer, "--label", labelKey+"="+key.ShortHash())
+	res, err := h.run(ctx, h.cfg.CommandTimeout, "ls", "--json", "--label", labelRole+"="+roleFixer, "--label", labelKey+"="+key.ShortHash())
 	if err != nil {
 		return nil, err
 	}
 	var resp lsResponse
-	if err := json.Unmarshal(out, &resp); err != nil {
+	if err := json.Unmarshal(res.Stdout, &resp); err != nil {
 		return nil, fmt.Errorf("decode hc ls fixer: %w", err)
 	}
+	var lookupErr error
 	for _, term := range resp.Terminals {
 		if term.State != "live" {
 			continue
 		}
-		sess, err := h.GetAgent(ctx, term.Address)
+		sess, err := h.getAgent(ctx, term.Address)
 		if err != nil {
-			return nil, err
+			lookupErr = errors.Join(lookupErr, fmt.Errorf("inspect fixer %s: %w", term.Address, err))
+			continue
 		}
 		if sess != nil && sess.Alive {
 			return sess, nil
 		}
 	}
-	return nil, nil
+	return nil, lookupErr
 }
 
 func (h *Harness) SpawnFixer(ctx context.Context, req domain.SpawnRequest) (*domain.AgentSession, error) {
-	template := req.Template
-	if template == "" {
-		template = h.cfg.Template
+	res, runErr := h.run(ctx, h.cfg.SendTimeout, h.spawnArgs(req)...)
+	killed := res.Started && res.ExitCode < 0
+	if runErr != nil && !killed {
+		return nil, runErr
 	}
 
-	labels := make(map[string]string, len(req.Labels)+4)
-	for k, v := range req.Labels {
-		labels[k] = v
+	var created getTerminal
+	err := json.Unmarshal(res.Stdout, &created)
+	if err == nil && created.Address == "" {
+		err = errors.New("no terminal address")
 	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: decode hc run: %w", ports.ErrDeliveryUncertain, errors.Join(runErr, err))
+	}
+
+	sess := h.toSession(&created)
+	first := created.FirstMessage
+	switch {
+	case first != nil && !first.Sent:
+		reason := "unknown"
+		if first.Reason != nil {
+			reason = *first.Reason
+		}
+		return sess, fmt.Errorf("%w: first_message not sent (%s)", ports.ErrNotDelivered, reason)
+	case runErr != nil && first == nil:
+		return sess, fmt.Errorf("%w: %w", ports.ErrDeliveryUncertain, runErr)
+	}
+	return sess, nil
+}
+
+func (h *Harness) spawnArgs(req domain.SpawnRequest) []string {
+	labels := make(map[string]string, len(req.Labels)+4)
+	maps.Copy(labels, req.Labels)
 	labels[labelRole] = roleFixer
 	labels[labelKey] = req.Key.ShortHash()
 
@@ -154,48 +175,32 @@ func (h *Harness) SpawnFixer(ctx context.Context, req domain.SpawnRequest) (*dom
 		}
 	}
 
-	args := []string{"run", "--json", "--bg", "--keep", "--no-parent"}
-	if name := h.sanitizeName(req.Name); name != "" {
-		args = append(args, "--name", name)
-	}
+	args := []string{"run", "--json", "--bg", "--keep", "--no-parent", "--name", h.fixerName(req.Key)}
 	if req.CWD != "" {
 		args = append(args, "--cwd", req.CWD)
 	}
+	for _, k := range h.sortedKeys(labels) {
+		if labels[k] != "" {
+			args = append(args, "--label", k+"="+labels[k])
+		}
+	}
+	return append(args, "--", h.cfg.Template, req.InitialMsg)
+}
 
+func (h *Harness) fixerName(key domain.FixerKey) string {
+	return fmt.Sprintf("mr-%d-%.8s", key.MRIID, key.ShortHash())
+}
+
+func (h *Harness) sortedKeys(labels map[string]string) []string {
 	keys := make([]string, 0, len(labels))
 	for k := range labels {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
-		if labels[k] != "" {
-			args = append(args, "--label", k+"="+labels[k])
-		}
-	}
-
-	args = append(args, template, req.InitialMsg)
-
-	out, _, err := h.runner.Run(ctx, args...)
-	if err != nil {
-		return nil, err
-	}
-
-	var created getTerminal
-	if err := json.Unmarshal(out, &created); err != nil {
-		return nil, fmt.Errorf("decode hc run: %w", err)
-	}
-	sess := h.toSession(&created)
-	if created.FirstMessage != nil && !created.FirstMessage.Sent {
-		reason := "unknown"
-		if created.FirstMessage.Reason != nil {
-			reason = *created.FirstMessage.Reason
-		}
-		return sess, fmt.Errorf("%w: first_message not sent (%s)", ports.ErrDeliveryUncertain, reason)
-	}
-	return sess, nil
+	return keys
 }
 
-func (h *Harness) GetAgent(ctx context.Context, id string) (*domain.AgentSession, error) {
+func (h *Harness) getAgent(ctx context.Context, id string) (*domain.AgentSession, error) {
 	detail, err := h.getRawTerminal(ctx, id)
 	if err != nil {
 		return nil, err
@@ -207,7 +212,7 @@ func (h *Harness) GetAgent(ctx context.Context, id string) (*domain.AgentSession
 }
 
 func (h *Harness) SendMessage(ctx context.Context, id string, msg string) error {
-	sess, err := h.GetAgent(ctx, id)
+	sess, err := h.getAgent(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -219,44 +224,86 @@ func (h *Harness) SendMessage(ctx context.Context, id string, msg string) error 
 		return ports.ErrAgentBusy
 	case domain.AgentStatusBlocked:
 		return ports.ErrAgentBlocked
+	case domain.AgentStatusError:
+		return fmt.Errorf("%w: agent status is error", ports.ErrAgentBlocked)
 	case domain.AgentStatusIdle, domain.AgentStatusDone:
 	default:
 		return fmt.Errorf("%w: status=%s", ports.ErrAgentBusy, sess.Status)
 	}
 
-	_, code, err := h.runner.Run(ctx, "send", "--json", id, msg)
-	if err != nil {
-		switch code {
-		case exitBlocked:
-			return ports.ErrAgentBlocked
-		case exitStatusMis:
-			return ports.ErrAgentBusy
-		case exitNotFound, exitFinished:
-			return ports.ErrAgentGone
-		default:
-			return fmt.Errorf("%w: %v", ports.ErrDeliveryUncertain, err)
-		}
+	res, err := h.run(ctx, h.cfg.SendTimeout, "send", "--json", "--", id, msg)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if !res.Started {
+		return err
+	}
+	switch res.ExitCode {
+	case exitBlocked:
+		return ports.ErrAgentBlocked
+	case exitStatusMis:
+		return ports.ErrAgentBusy
+	case exitNotFound, exitFinished:
+		return ports.ErrAgentGone
+	default:
+		return fmt.Errorf("%w: %w", ports.ErrDeliveryUncertain, err)
+	}
 }
 
 func (h *Harness) UpdateLabels(ctx context.Context, id string, labels map[string]string) error {
 	if len(labels) == 0 {
 		return nil
 	}
-	keys := make([]string, 0, len(labels))
-	for k := range labels {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	args := make([]string, 0, len(keys)+2)
+	args := make([]string, 0, len(labels)+2)
 	args = append(args, "label", id)
-	for _, k := range keys {
+	for _, k := range h.sortedKeys(labels) {
 		args = append(args, k+"="+labels[k])
 	}
-	_, _, err := h.runner.Run(ctx, args...)
+	_, err := h.run(ctx, h.cfg.CommandTimeout, args...)
 	return err
+}
+
+func (h *Harness) Diagnose(ctx context.Context) []ports.Diagnostic {
+	return []ports.Diagnostic{h.diagnoseBinary(ctx), h.diagnoseTemplate(ctx)}
+}
+
+func (h *Harness) diagnoseBinary(ctx context.Context) ports.Diagnostic {
+	diag := ports.Diagnostic{Name: "hc"}
+	res, err := h.run(ctx, h.cfg.CommandTimeout, "--version")
+	if err != nil {
+		diag.Err = err
+		return diag
+	}
+	diag.Detail = strings.TrimSpace(string(res.Stdout))
+	return diag
+}
+
+func (h *Harness) diagnoseTemplate(ctx context.Context) ports.Diagnostic {
+	diag := ports.Diagnostic{Name: "herdr template"}
+	res, err := h.run(ctx, h.cfg.CommandTimeout, "templates", "--json")
+	if err != nil {
+		diag.Err = err
+		return diag
+	}
+	var resp templatesResponse
+	if err := json.Unmarshal(res.Stdout, &resp); err != nil {
+		diag.Err = fmt.Errorf("decode hc templates: %w", err)
+		return diag
+	}
+	for _, t := range resp.Templates {
+		if t.Name == h.cfg.Template {
+			diag.Detail = fmt.Sprintf("%s (%s)", t.Name, t.Command)
+			return diag
+		}
+	}
+	diag.Err = fmt.Errorf("template %q not found", h.cfg.Template)
+	return diag
+}
+
+func (h *Harness) run(ctx context.Context, timeout time.Duration, args ...string) (RunResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return h.runner.Run(ctx, args...)
 }
 
 func (h *Harness) SubscribeEvents(ctx context.Context) (<-chan domain.HarnessEvent, error) {
@@ -269,119 +316,104 @@ func (h *Harness) eventLoop(ctx context.Context, out chan<- domain.HarnessEvent)
 	defer close(out)
 	backoff := time.Second
 
-	for {
+	for ctx.Err() == nil {
+		received, err := h.consumeStream(ctx, out)
 		if ctx.Err() != nil {
 			return
 		}
-		stream, wait, err := h.runner.StartStream(ctx, "events", "--json")
 		if err != nil {
-			h.logger.Warn("hc events stream failed to start", "err", err)
-			if !h.sleep(ctx, backoff) {
-				return
-			}
-			backoff = min(backoff*2, 30*time.Second)
-			continue
+			h.logger.Warn("hc events stream failed", "err", err)
 		}
-
-		backoff = time.Second
-		scanner := bufio.NewScanner(stream)
-		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
-		for scanner.Scan() {
-			for _, ev := range h.decodeEventLine(scanner.Bytes()) {
-				select {
-				case out <- ev:
-				case <-ctx.Done():
-					_ = stream.Close()
-					_ = wait()
-					return
-				}
-			}
-		}
-		_ = stream.Close()
-		_ = wait()
-
-		if ctx.Err() != nil {
-			return
+		if received {
+			backoff = time.Second
 		}
 		if !h.sleep(ctx, backoff) {
 			return
 		}
-		backoff = min(backoff*2, 30*time.Second)
+		backoff = min(backoff*2, maxBackoff)
 	}
+}
+
+func (h *Harness) consumeStream(ctx context.Context, out chan<- domain.HarnessEvent) (bool, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, wait, err := h.runner.StartStream(streamCtx, "events", "--json")
+	if err != nil {
+		return false, fmt.Errorf("start events stream: %w", err)
+	}
+	defer stream.Close()
+
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEventLine)
+
+	received := false
+	for scanner.Scan() {
+		received = true
+		for _, ev := range h.decodeEventLine(scanner.Bytes()) {
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				cancel()
+				return received, errors.Join(ctx.Err(), wait())
+			}
+		}
+	}
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		scanErr = fmt.Errorf("read events stream: %w", scanErr)
+		cancel()
+	}
+	return received, errors.Join(scanErr, wait())
 }
 
 func (h *Harness) decodeEventLine(line []byte) []domain.HarnessEvent {
-	var raw map[string]any
-	if err := json.Unmarshal(line, &raw); err != nil {
+	var ev eventLine
+	if err := json.Unmarshal(line, &ev); err != nil {
+		h.logger.Warn("undecodable hc event line", "err", err)
+		return nil
+	}
+	changed := domain.HarnessEvent{Kind: domain.EventWorkspaceChanged}
+	if ev.Terminals != nil || ev.Method == "missed" {
+		return []domain.HarnessEvent{changed}
+	}
+	if ev.Method != "event" {
 		return nil
 	}
 
-	kind, _ := raw["event"].(string)
-	if kind == "" {
-		kind, _ = raw["type"].(string)
-	}
-	if kind == "" {
-		kind, _ = raw["kind"].(string)
-	}
-	addr, _ := raw["address"].(string)
-	if addr == "" {
-		addr, _ = raw["terminal"].(string)
-	}
-
-	var events []domain.HarnessEvent
-	lower := strings.ToLower(kind)
-	switch {
-	case strings.Contains(lower, "exit") || strings.Contains(lower, "finish") || strings.Contains(lower, "remove"):
-		if addr != "" {
-			events = append(events, domain.HarnessEvent{Kind: domain.EventAgentExited, AgentID: addr})
+	id := ev.Params.Terminal
+	switch ev.Params.Type {
+	case "status":
+		if id == "" {
+			return nil
 		}
-		events = append(events, domain.HarnessEvent{Kind: domain.EventWorkspaceChanged})
-	case strings.Contains(lower, "status"):
-		status := h.extractEventStatus(raw)
-		if addr != "" {
-			events = append(events, domain.HarnessEvent{Kind: domain.EventAgentStatus, AgentID: addr, Status: status})
+		status := domain.AgentStatusUnknown
+		if ev.Params.Data.Status != nil {
+			status = h.mapStatus(ev.Params.Data.Status.State)
 		}
+		return []domain.HarnessEvent{{Kind: domain.EventAgentStatus, AgentID: id, Status: status}}
+	case "finished", "removed", "lost":
+		if id == "" {
+			return []domain.HarnessEvent{changed}
+		}
+		return []domain.HarnessEvent{{Kind: domain.EventAgentExited, AgentID: id}, changed}
+	case "created", "restarted", "labels":
+		return []domain.HarnessEvent{changed}
 	default:
-		if addr != "" {
-			if status := h.extractEventStatus(raw); status != domain.AgentStatusUnknown {
-				events = append(events, domain.HarnessEvent{Kind: domain.EventAgentStatus, AgentID: addr, Status: status})
-			}
-		}
-		events = append(events, domain.HarnessEvent{Kind: domain.EventWorkspaceChanged})
+		return nil
 	}
-	return events
-}
-
-func (h *Harness) extractEventStatus(raw map[string]any) domain.AgentStatus {
-	if s, ok := raw["status"].(string); ok {
-		return h.mapStatus(s)
-	}
-	if obj, ok := raw["status"].(map[string]any); ok {
-		if s, ok := obj["state"].(string); ok {
-			return h.mapStatus(s)
-		}
-	}
-	if term, ok := raw["terminal"].(map[string]any); ok {
-		if obj, ok := term["status"].(map[string]any); ok {
-			if s, ok := obj["state"].(string); ok {
-				return h.mapStatus(s)
-			}
-		}
-	}
-	return domain.AgentStatusUnknown
 }
 
 func (h *Harness) getRawTerminal(ctx context.Context, id string) (*getTerminal, error) {
-	out, code, err := h.runner.Run(ctx, "get", "--json", id)
+	res, err := h.run(ctx, h.cfg.CommandTimeout, "get", "--json", id)
 	if err != nil {
-		if code == exitNotFound {
+		if res.Started && res.ExitCode == exitNotFound {
 			return nil, nil
 		}
 		return nil, err
 	}
 	var detail getTerminal
-	if err := json.Unmarshal(out, &detail); err != nil {
+	if err := json.Unmarshal(res.Stdout, &detail); err != nil {
 		return nil, fmt.Errorf("decode hc get %s: %w", id, err)
 	}
 	return &detail, nil
@@ -400,9 +432,7 @@ func (h *Harness) toSession(t *getTerminal) *domain.AgentSession {
 		status = h.mapStatus(t.Status.State)
 	}
 	labels := make(map[string]string, len(t.Labels))
-	for k, v := range t.Labels {
-		labels[k] = v
-	}
+	maps.Copy(labels, t.Labels)
 	return &domain.AgentSession{
 		ID:     t.Address,
 		CWD:    h.resolveLiveCWD(t),
@@ -427,16 +457,6 @@ func (h *Harness) mapStatus(s string) domain.AgentStatus {
 	default:
 		return domain.AgentStatusUnknown
 	}
-}
-
-func (h *Harness) sanitizeName(name string) string {
-	s := strings.ToLower(strings.TrimSpace(name))
-	s = invalidNameChars.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-_")
-	if len(s) > 32 {
-		s = s[:32]
-	}
-	return s
 }
 
 func (h *Harness) randomTabID() string {

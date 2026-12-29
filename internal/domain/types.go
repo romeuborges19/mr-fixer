@@ -23,6 +23,51 @@ func (s AgentStatus) IsReadyForInput() bool {
 	return s == AgentStatusIdle || s == AgentStatusDone
 }
 
+const MRStateOpened = "opened"
+
+type ReviewState string
+
+const (
+	ReviewStateUnreviewed       ReviewState = "unreviewed"
+	ReviewStateReviewStarted    ReviewState = "review_started"
+	ReviewStateReviewed         ReviewState = "reviewed"
+	ReviewStateRequestedChanges ReviewState = "requested_changes"
+	ReviewStateApproved         ReviewState = "approved"
+	ReviewStateUnapproved       ReviewState = "unapproved"
+)
+
+func (s ReviewState) IsSubmitted() bool {
+	return s == ReviewStateReviewed || s == ReviewStateRequestedChanges
+}
+
+type AccessLevel int
+
+const (
+	AccessLevelNone       AccessLevel = 0
+	AccessLevelGuest      AccessLevel = 10
+	AccessLevelPlanner    AccessLevel = 15
+	AccessLevelReporter   AccessLevel = 20
+	AccessLevelDeveloper  AccessLevel = 30
+	AccessLevelMaintainer AccessLevel = 40
+	AccessLevelOwner      AccessLevel = 50
+)
+
+var accessLevelNames = map[string]AccessLevel{
+	"":           AccessLevelNone,
+	"none":       AccessLevelNone,
+	"guest":      AccessLevelGuest,
+	"planner":    AccessLevelPlanner,
+	"reporter":   AccessLevelReporter,
+	"developer":  AccessLevelDeveloper,
+	"maintainer": AccessLevelMaintainer,
+	"owner":      AccessLevelOwner,
+}
+
+func ParseAccessLevel(name string) (AccessLevel, bool) {
+	level, ok := accessLevelNames[strings.ToLower(strings.TrimSpace(name))]
+	return level, ok
+}
+
 type RepoRemote struct {
 	Host        string
 	ProjectPath string
@@ -51,16 +96,15 @@ func (k FixerKey) ShortHash() string {
 type OpenWorkspace struct {
 	WorkspaceID string
 	CWD         string
-	Metadata    map[string]string
 }
 
 type GitWorktree struct {
-	Root         string
-	Branch       string
-	HeadSHA      string
-	Dirty        bool
-	DirtySummary string
-	Remote       RepoRemote
+	Root     string
+	Branch   string
+	HeadSHA  string
+	Dirty    bool
+	Remote   RepoRemote
+	Upstream *RepoRemote
 }
 
 type ResolvedWorkspace struct {
@@ -84,46 +128,43 @@ type MergeRequest struct {
 }
 
 type DiffPosition struct {
-	NewPath      string
-	OldPath      string
-	NewLine      int
-	OldLine      int
-	PositionType string
+	NewPath string
+	OldPath string
+	NewLine int
+	OldLine int
 }
 
 type Note struct {
-	ID           string
-	DiscussionID string
-	Author       string
-	Body         string
-	System       bool
-	CreatedAt    time.Time
-	UpdatedAt    time.Time
-	Position     *DiffPosition
+	ID                string
+	DiscussionID      string
+	Author            string
+	AuthorAccessLevel AccessLevel
+	Body              string
+	System            bool
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+	Position          *DiffPosition
 }
 
 type Discussion struct {
-	ID         string
-	Resolved   bool
-	Resolvable bool
-	Notes      []Note
+	ID       string
+	Resolved bool
+	Notes    []Note
 }
 
 type ReviewSnapshot struct {
 	MR             MergeRequest
 	CurrentUser    string
-	ReviewerStates map[string]string
+	ReviewerStates map[string]ReviewState
 	Discussions    []Discussion
-	FetchedAt      time.Time
 }
 
 type ReviewBatch struct {
 	MR               MergeRequest
 	Worktree         GitWorktree
-	WorkspaceID      string
 	Discussions      []Discussion
 	NewNoteIDs       map[string]bool
-	ReviewerStates   map[string]string
+	ReviewerStates   map[string]ReviewState
 	TriggerReason    string
 	DirtyBeforeSpawn bool
 	IsFollowUp       bool
@@ -139,10 +180,8 @@ type AgentSession struct {
 
 type SpawnRequest struct {
 	Key         FixerKey
-	Name        string
 	CWD         string
 	WorkspaceID string
-	Template    string
 	InitialMsg  string
 	Labels      map[string]string
 }

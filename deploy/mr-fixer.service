@@ -1,9 +1,10 @@
 [Unit]
 Description=mr-fixer GitLab MR review watcher daemon
-After=network-online.target
 
 [Service]
 Type=simple
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=-%h/.config/mr-fixer/env
 ExecStart=%h/.local/bin/mr-fixer run
 Restart=on-failure
 RestartSec=5s

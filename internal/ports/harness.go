@@ -9,8 +9,9 @@ import (
 
 var (
 	ErrAgentBusy         = errors.New("agent is currently working")
-	ErrAgentBlocked      = errors.New("agent is blocked waiting for user input")
+	ErrAgentBlocked      = errors.New("agent needs user attention")
 	ErrAgentGone         = errors.New("agent is no longer running")
+	ErrNotDelivered      = errors.New("message was not delivered")
 	ErrDeliveryUncertain = errors.New("message delivery status is uncertain")
 )
 
@@ -19,7 +20,6 @@ type WorkspaceHarness interface {
 	ListOpenWorkspaces(ctx context.Context) ([]domain.OpenWorkspace, error)
 	FindFixer(ctx context.Context, key domain.FixerKey) (*domain.AgentSession, error)
 	SpawnFixer(ctx context.Context, req domain.SpawnRequest) (*domain.AgentSession, error)
-	GetAgent(ctx context.Context, id string) (*domain.AgentSession, error)
 	SendMessage(ctx context.Context, id string, msg string) error
 	UpdateLabels(ctx context.Context, id string, labels map[string]string) error
 	SubscribeEvents(ctx context.Context) (<-chan domain.HarnessEvent, error)

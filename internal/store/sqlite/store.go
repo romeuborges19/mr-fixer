@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/romeuborges19/mr-fixer/internal/domain"
 	"github.com/romeuborges19/mr-fixer/internal/ports"
 )
 
@@ -56,6 +59,8 @@ CREATE TABLE IF NOT EXISTS dispatch_log (
 );
 `
 
+var migrations = []string{schemaSQL}
+
 type Store struct {
 	db *sql.DB
 }
@@ -67,33 +72,66 @@ func Open(path string) (*Store, error) {
 		}
 	}
 
-	db, err := sql.Open("sqlite", path)
+	s := &Store{}
+	dsn, err := s.dsn(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
 	}
 	db.SetMaxOpenConns(1)
 
-	s := &Store{db: db}
-	if err := s.init(); err != nil {
+	s.db = db
+	if err := s.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *Store) init() error {
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
+func (s *Store) dsn(path string) (string, error) {
+	query := url.Values{
+		"_pragma": {"busy_timeout(5000)"},
+		"_txlock": {"immediate"},
 	}
-	for _, p := range pragmas {
-		if _, err := s.db.Exec(p); err != nil {
-			return fmt.Errorf("exec %s: %w", p, err)
+	if path == ":memory:" {
+		return path + "?" + query.Encode(), nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve state db path %s: %w", path, err)
+	}
+	query.Add("_pragma", "journal_mode(WAL)")
+	uri := url.URL{Scheme: "file", Path: abs, RawQuery: query.Encode()}
+	return uri.String(), nil
+}
+
+func (s *Store) migrate() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin migration: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version;").Scan(&version); err != nil {
+		return fmt.Errorf("read schema version: %w", err)
+	}
+	if version >= len(migrations) {
+		return nil
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err := tx.Exec(migrations[i]); err != nil {
+			return fmt.Errorf("apply migration %d: %w", i+1, err)
 		}
 	}
-	if _, err := s.db.Exec(schemaSQL); err != nil {
-		return fmt.Errorf("apply schema: %w", err)
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d;", len(migrations))); err != nil {
+		return fmt.Errorf("set schema version: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit migration: %w", err)
 	}
 	return nil
 }
@@ -154,7 +192,7 @@ FROM watched_mrs WHERE mr_key = ?;
 func (s *Store) ListWatchedMRs(ctx context.Context) ([]ports.WatchedMRRecord, error) {
 	const q = `
 SELECT mr_key, host, project_path, iid, source_branch, last_state, last_head_sha, fixer_agent_id, fixer_spawned_at, updated_at
-FROM watched_mrs ORDER BY updated_at DESC;
+FROM watched_mrs;
 `
 	rows, err := s.db.QueryContext(ctx, q)
 	if err != nil {
@@ -170,7 +208,11 @@ FROM watched_mrs ORDER BY updated_at DESC;
 		}
 		out = append(out, rec)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(out, func(a, b ports.WatchedMRRecord) int { return b.UpdatedAt.Compare(a.UpdatedAt) })
+	return out, nil
 }
 
 type rowScanner interface {
@@ -188,13 +230,17 @@ func (s *Store) scanWatchedMR(scanner rowScanner) (ports.WatchedMRRecord, error)
 		return rec, err
 	}
 	if spawned.Valid {
-		if t, err := time.Parse(time.RFC3339Nano, spawned.String); err == nil {
-			rec.FixerSpawnedAt = &t
+		t, err := time.Parse(time.RFC3339Nano, spawned.String)
+		if err != nil {
+			return rec, fmt.Errorf("parse fixer_spawned_at of %s: %w", rec.MRKey, err)
 		}
+		rec.FixerSpawnedAt = &t
 	}
-	if t, err := time.Parse(time.RFC3339Nano, updated); err == nil {
-		rec.UpdatedAt = t
+	t, err := time.Parse(time.RFC3339Nano, updated)
+	if err != nil {
+		return rec, fmt.Errorf("parse updated_at of %s: %w", rec.MRKey, err)
 	}
+	rec.UpdatedAt = t
 	return rec, nil
 }
 
@@ -244,16 +290,17 @@ func (s *Store) GetProcessedNoteIDs(ctx context.Context, mrKey string) (map[stri
 	return out, rows.Err()
 }
 
-func (s *Store) GetReviewerStates(ctx context.Context, mrKey string) (map[string]string, error) {
+func (s *Store) GetReviewerStates(ctx context.Context, mrKey string) (map[string]domain.ReviewState, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT username, review_state FROM reviewer_states WHERE mr_key = ?;`, mrKey)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := make(map[string]string)
+	out := make(map[string]domain.ReviewState)
 	for rows.Next() {
-		var user, state string
+		var user string
+		var state domain.ReviewState
 		if err := rows.Scan(&user, &state); err != nil {
 			return nil, err
 		}
@@ -262,22 +309,20 @@ func (s *Store) GetReviewerStates(ctx context.Context, mrKey string) (map[string
 	return out, rows.Err()
 }
 
-func (s *Store) UpsertReviewerStates(ctx context.Context, mrKey string, states map[string]string) error {
-	if len(states) == 0 {
-		return nil
-	}
+func (s *Store) ReplaceReviewerStates(ctx context.Context, mrKey string, states map[string]domain.ReviewState) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	if _, err := tx.ExecContext(ctx, `DELETE FROM reviewer_states WHERE mr_key = ?;`, mrKey); err != nil {
+		return err
+	}
+
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO reviewer_states (mr_key, username, review_state, updated_at)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(mr_key, username) DO UPDATE SET
-	review_state = excluded.review_state,
-	updated_at = excluded.updated_at;
+VALUES (?, ?, ?, ?);
 `)
 	if err != nil {
 		return err
@@ -329,11 +374,69 @@ FROM dispatch_log ORDER BY id DESC LIMIT ?;
 		if err := rows.Scan(&rec.ID, &rec.MRKey, &rec.AgentID, &rawIDs, &rec.Status, &rec.ErrorText, &created); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(rawIDs), &rec.NoteIDs)
-		if t, err := time.Parse(time.RFC3339Nano, created); err == nil {
-			rec.CreatedAt = t
+		if err := json.Unmarshal([]byte(rawIDs), &rec.NoteIDs); err != nil {
+			return nil, fmt.Errorf("decode note ids of dispatch %d: %w", rec.ID, err)
 		}
+		createdAt, err := time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			return nil, fmt.Errorf("parse created_at of dispatch %d: %w", rec.ID, err)
+		}
+		rec.CreatedAt = createdAt
 		out = append(out, rec)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) PruneClosedMRs(ctx context.Context, updatedBefore time.Time) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	keys, err := s.closedMRKeys(ctx, tx, updatedBefore)
+	if err != nil {
+		return 0, err
+	}
+	deletes := []string{
+		`DELETE FROM processed_notes WHERE mr_key = ?;`,
+		`DELETE FROM reviewer_states WHERE mr_key = ?;`,
+		`DELETE FROM dispatch_log WHERE mr_key = ?;`,
+		`DELETE FROM watched_mrs WHERE mr_key = ?;`,
+	}
+	for _, key := range keys {
+		for _, q := range deletes {
+			if _, err := tx.ExecContext(ctx, q, key); err != nil {
+				return 0, fmt.Errorf("prune %s: %w", key, err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(keys), nil
+}
+
+func (s *Store) closedMRKeys(ctx context.Context, tx *sql.Tx, updatedBefore time.Time) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT mr_key, updated_at FROM watched_mrs WHERE last_state != ?;`, domain.MRStateOpened)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var keys []string
+	for rows.Next() {
+		var key, updated string
+		if err := rows.Scan(&key, &updated); err != nil {
+			return nil, err
+		}
+		updatedAt, err := time.Parse(time.RFC3339Nano, updated)
+		if err != nil {
+			return nil, fmt.Errorf("parse updated_at of %s: %w", key, err)
+		}
+		if updatedAt.Before(updatedBefore) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, rows.Err()
 }

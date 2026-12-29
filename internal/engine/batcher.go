@@ -1,10 +1,18 @@
 package engine
 
 import (
+	"maps"
 	"sort"
 	"time"
 
 	"github.com/romeuborges19/mr-fixer/internal/domain"
+)
+
+const (
+	reasonBacklog         = "workspace_open_backlog"
+	reasonReviewSubmitted = "review_submitted"
+	reasonDebounce        = "debounce_elapsed"
+	reasonMaxWait         = "max_batch_wait"
 )
 
 type BatchConfig struct {
@@ -18,9 +26,14 @@ type PendingBatch struct {
 	FirstSeen       time.Time
 	LastSeen        time.Time
 	ReviewSubmitted bool
+	Backlog         bool
 	Notes           map[string]string
 	Snapshot        *domain.ReviewSnapshot
-	TriggerReason   string
+}
+
+type ReadyBatch struct {
+	Batch  *PendingBatch
+	Reason string
 }
 
 type ReviewBatcher struct {
@@ -41,100 +54,64 @@ func (b *ReviewBatcher) Observe(
 	snap *domain.ReviewSnapshot,
 	actionableNotes map[string]string,
 	reviewSubmitted bool,
-	isBacklog bool,
+	backlog bool,
 ) {
 	existing, exists := b.pending[mrKey]
-
-	if len(actionableNotes) == 0 {
-		if exists && reviewSubmitted {
-			existing.ReviewSubmitted = true
-			existing.Snapshot = snap
-			if existing.TriggerReason == "" {
-				existing.TriggerReason = "review_submitted"
-			}
-		}
-		return
-	}
-
 	if !exists {
-		notesCopy := make(map[string]string, len(actionableNotes))
-		for k, v := range actionableNotes {
-			notesCopy[k] = v
-		}
-		reason := "debounce_elapsed"
-		fastFlush := reviewSubmitted
-		if isBacklog {
-			reason = "workspace_open_backlog"
-			fastFlush = true
-		} else if reviewSubmitted {
-			reason = "review_submitted"
+		if len(actionableNotes) == 0 {
+			return
 		}
 		b.pending[mrKey] = &PendingBatch{
 			MRKey:           mrKey,
 			FirstSeen:       now,
 			LastSeen:        now,
-			ReviewSubmitted: fastFlush,
-			Notes:           notesCopy,
+			ReviewSubmitted: reviewSubmitted,
+			Backlog:         backlog,
+			Notes:           maps.Clone(actionableNotes),
 			Snapshot:        snap,
-			TriggerReason:   reason,
 		}
 		return
 	}
 
-	addedNew := false
 	for noteID, discID := range actionableNotes {
 		if _, seen := existing.Notes[noteID]; !seen {
 			existing.Notes[noteID] = discID
-			addedNew = true
+			existing.LastSeen = now
 		}
 	}
-	if addedNew {
-		existing.LastSeen = now
-	}
-	if reviewSubmitted {
-		existing.ReviewSubmitted = true
-		existing.TriggerReason = "review_submitted"
-	}
+	existing.ReviewSubmitted = existing.ReviewSubmitted || reviewSubmitted
 	existing.Snapshot = snap
 }
 
-func (b *ReviewBatcher) ReadyKeys(now time.Time) []string {
-	var ready []string
-	for mrKey, batch := range b.pending {
-		if b.isReady(now, batch) {
-			ready = append(ready, mrKey)
+func (b *ReviewBatcher) Ready(now time.Time) []ReadyBatch {
+	var ready []ReadyBatch
+	for _, batch := range b.pending {
+		if reason, ok := b.flushReason(now, batch); ok {
+			ready = append(ready, ReadyBatch{Batch: batch, Reason: reason})
 		}
 	}
-	sort.Strings(ready)
+	sort.Slice(ready, func(i, j int) bool { return ready[i].Batch.MRKey < ready[j].Batch.MRKey })
 	return ready
 }
 
-func (b *ReviewBatcher) isReady(now time.Time, batch *PendingBatch) bool {
+func (b *ReviewBatcher) flushReason(now time.Time, batch *PendingBatch) (string, bool) {
 	if len(batch.Notes) == 0 {
-		return false
+		return "", false
 	}
-	if batch.ReviewSubmitted && now.Sub(batch.LastSeen) >= b.cfg.SubmitGraceWindow {
-		return true
+	quiet := now.Sub(batch.LastSeen)
+	switch {
+	case batch.Backlog && quiet >= b.cfg.SubmitGraceWindow:
+		return reasonBacklog, true
+	case batch.ReviewSubmitted && quiet >= b.cfg.SubmitGraceWindow:
+		return reasonReviewSubmitted, true
+	case quiet >= b.cfg.DebounceWindow:
+		return reasonDebounce, true
+	case now.Sub(batch.FirstSeen) >= b.cfg.MaxBatchWait:
+		return reasonMaxWait, true
 	}
-	if now.Sub(batch.LastSeen) >= b.cfg.DebounceWindow {
-		return true
-	}
-	if now.Sub(batch.FirstSeen) >= b.cfg.MaxBatchWait {
-		batch.TriggerReason = "max_batch_wait"
-		return true
-	}
-	return false
-}
-
-func (b *ReviewBatcher) Get(mrKey string) (*PendingBatch, bool) {
-	batch, ok := b.pending[mrKey]
-	return batch, ok
+	return "", false
 }
 
 func (b *ReviewBatcher) Delete(mrKey string) {
 	delete(b.pending, mrKey)
-}
-
-func (b *ReviewBatcher) PendingCount() int {
-	return len(b.pending)
 }

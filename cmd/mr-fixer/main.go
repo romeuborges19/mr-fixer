@@ -2,20 +2,18 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"text/tabwriter"
 
 	"github.com/romeuborges19/mr-fixer/internal/config"
+	"github.com/romeuborges19/mr-fixer/internal/domain"
 	"github.com/romeuborges19/mr-fixer/internal/engine"
 	"github.com/romeuborges19/mr-fixer/internal/forge/gitlab"
 	"github.com/romeuborges19/mr-fixer/internal/gitlocal"
@@ -75,6 +73,28 @@ func buildHarness(cfg config.Config, logger *slog.Logger) (ports.WorkspaceHarnes
 	}
 }
 
+func engineConfig(cfg config.Config) engine.Config {
+	return engine.Config{
+		WorkspaceReconcile:  cfg.Polling.WorkspaceReconcile,
+		MRDiscoveryInterval: cfg.Polling.MRDiscoveryInterval,
+		MRWatchInterval:     cfg.Polling.MRWatchInterval,
+		Batch: engine.BatchConfig{
+			DebounceWindow:    cfg.Polling.DebounceWindow,
+			SubmitGraceWindow: cfg.Polling.SubmitGraceWindow,
+			MaxBatchWait:      cfg.Polling.MaxBatchWait,
+		},
+		IgnoredBranches:           cfg.Forge.GitLab.IgnoredBranches,
+		IgnoredAuthors:            cfg.Forge.GitLab.IgnoredAuthors,
+		AllowedAuthors:            cfg.Forge.GitLab.AllowedAuthors,
+		MinAuthorAccessLevel:      cfg.Forge.GitLab.MinAuthorLevel(),
+		IgnoreResolvedDiscussions: cfg.Forge.GitLab.IgnoreResolvedDiscussions,
+		IgnoreExistingBacklog:     cfg.Behavior.OnWorkspaceOpenBacklog == "ignore_existing",
+		RequireCleanTreeOnSpawn:   cfg.Behavior.RequireCleanTreeOnSpawn,
+		OnlyAuthoredMRs:           cfg.Behavior.OnlyAuthoredMRs,
+		StateRetention:            cfg.StateRetention,
+	}
+}
+
 func runDaemon(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "path to config.yaml")
@@ -98,8 +118,8 @@ func runDaemon(args []string) error {
 	if err != nil {
 		return err
 	}
-	forge := gitlab.New(cfg.Forge.GitLab)
-	gitInsp := gitlocal.NewInspector()
+	forge := gitlab.New(cfg.Forge.GitLab, logger)
+	gitInsp := gitlocal.NewInspector(cfg.Git.Timeout)
 	store, err := sqlite.Open(cfg.StateDB)
 	if err != nil {
 		return err
@@ -112,12 +132,15 @@ func runDaemon(args []string) error {
 	}
 	notifier := notify.NewDesktop(cfg.Behavior.EnableDesktopNotify, logger)
 
-	coord := engine.NewCoordinator(cfg, harness, forge, gitInsp, store, notifier, promptRenderer, logger)
+	coord := engine.NewCoordinator(engineConfig(cfg), harness, forge, gitInsp, store, notifier, promptRenderer, logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("mr-fixer daemon started", "harness", harness.Name(), "template", cfg.Harness.Herdr.Template, "state_db", cfg.StateDB)
+	if len(cfg.Forge.GitLab.AllowedAuthors) == 0 && cfg.Forge.GitLab.MinAuthorLevel() == domain.AccessLevelNone {
+		logger.Warn("every comment author is trusted: review comments from anyone who can comment reach the fixer agent; set forge.gitlab.allowed_authors or min_author_access_level")
+	}
+	logger.Info("mr-fixer daemon started", "harness", harness.Name(), "state_db", cfg.StateDB)
 	err = coord.Run(ctx)
 	if errors.Is(err, context.Canceled) {
 		logger.Info("mr-fixer daemon stopped")
@@ -142,7 +165,7 @@ func runStatus(args []string) error {
 	if err != nil {
 		return err
 	}
-	gitInsp := gitlocal.NewInspector()
+	gitInsp := gitlocal.NewInspector(cfg.Git.Timeout)
 	ctx := context.Background()
 
 	fmt.Printf("Open Workspaces (%s):\n", harness.Name())
@@ -213,68 +236,43 @@ func runDoctor(args []string) error {
 	if err != nil {
 		return err
 	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	harness, err := buildHarness(cfg, logger)
+	if err != nil {
+		return err
+	}
+
+	diagnosers := []ports.Diagnoser{
+		gitlocal.NewInspector(cfg.Git.Timeout),
+		gitlab.New(cfg.Forge.GitLab, logger),
+		notify.NewDesktop(cfg.Behavior.EnableDesktopNotify, logger),
+	}
+	if d, ok := harness.(ports.Diagnoser); ok {
+		diagnosers = append(diagnosers, d)
+	}
+
+	promptCheck := ports.Diagnostic{Name: "prompt template", Detail: "default (embedded)"}
+	if path := cfg.Behavior.PromptTemplateFile; path != "" {
+		promptCheck.Detail = path
+	}
+	if _, err := engine.NewPromptRenderer(cfg.Behavior.PromptTemplateFile); err != nil {
+		promptCheck.Err = err
+	}
+
 	ctx := context.Background()
+	results := []ports.Diagnostic{promptCheck}
+	for _, d := range diagnosers {
+		results = append(results, d.Diagnose(ctx)...)
+	}
+
 	failed := false
-
-	check := func(name string, fn func() (string, error)) {
-		msg, err := fn()
-		if err != nil {
-			fmt.Printf("[FAIL] %s: %v\n", name, err)
+	for _, res := range results {
+		if res.Err != nil {
+			fmt.Printf("[FAIL] %s: %v\n", res.Name, res.Err)
 			failed = true
-			return
+			continue
 		}
-		fmt.Printf("[OK]   %s: %s\n", name, msg)
-	}
-
-	check("git", func() (string, error) {
-		out, err := exec.CommandContext(ctx, "git", "--version").Output()
-		if err != nil {
-			return "", err
-		}
-		return strings.TrimSpace(string(out)), nil
-	})
-
-	if cfg.Harness.Type == "herdr" {
-		check("hc", func() (string, error) {
-			out, err := exec.CommandContext(ctx, cfg.Harness.Herdr.HCBin, "--version").Output()
-			if err != nil {
-				return "", err
-			}
-			return strings.TrimSpace(string(out)), nil
-		})
-		check("herdr template", func() (string, error) {
-			out, err := exec.CommandContext(ctx, cfg.Harness.Herdr.HCBin, "templates", "--json").Output()
-			if err != nil {
-				return "", err
-			}
-			var resp struct {
-				Templates []struct {
-					Name    string `json:"name"`
-					Command string `json:"command"`
-				} `json:"templates"`
-			}
-			if err := json.Unmarshal(out, &resp); err != nil {
-				return "", err
-			}
-			for _, t := range resp.Templates {
-				if t.Name == cfg.Harness.Herdr.Template {
-					return fmt.Sprintf("%s (%s)", t.Name, t.Command), nil
-				}
-			}
-			return "", fmt.Errorf("template %q not found in `hc templates`", cfg.Harness.Herdr.Template)
-		})
-	}
-
-	forge := gitlab.New(cfg.Forge.GitLab)
-	for _, h := range cfg.Forge.GitLab.Hosts {
-		host := h.Host
-		check("gitlab "+host, func() (string, error) {
-			user, err := forge.CurrentUser(ctx, host)
-			if err != nil {
-				return "", err
-			}
-			return "authenticated as @" + user, nil
-		})
+		fmt.Printf("[OK]   %s: %s\n", res.Name, res.Detail)
 	}
 
 	if failed {

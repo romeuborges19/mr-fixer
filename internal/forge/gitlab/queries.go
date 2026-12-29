@@ -14,7 +14,7 @@ query($projectPath: ID!, $sourceBranches: [String!]) {
     username
   }
   project(fullPath: $projectPath) {
-    mergeRequests(sourceBranches: $sourceBranches, state: opened, first: 10) {
+    mergeRequests(sourceBranches: $sourceBranches, state: opened, first: 100) {
       nodes {
         iid
         title
@@ -25,6 +25,9 @@ query($projectPath: ID!, $sourceBranches: [String!]) {
         diffHeadSha
         author {
           username
+        }
+        sourceProject {
+          fullPath
         }
       }
     }
@@ -57,33 +60,30 @@ query($projectPath: ID!, $iid: String!, $after: String) {
           }
         }
       }
-      discussions(first: 100, after: $after) {
+      notes(first: 100, after: $after, filter: ONLY_COMMENTS) {
         pageInfo {
           hasNextPage
           endCursor
         }
         nodes {
           id
-          resolved
-          resolvable
-          notes(first: 100) {
-            nodes {
-              id
-              system
-              createdAt
-              updatedAt
-              body
-              author {
-                username
-              }
-              position {
-                newPath
-                oldPath
-                newLine
-                oldLine
-                positionType
-              }
-            }
+          system
+          createdAt
+          updatedAt
+          body
+          author {
+            username
+          }
+          maxAccessLevelOfAuthor
+          position {
+            newPath
+            oldPath
+            newLine
+            oldLine
+          }
+          discussion {
+            id
+            resolved
           }
         }
       }

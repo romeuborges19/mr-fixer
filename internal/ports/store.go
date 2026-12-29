@@ -3,6 +3,8 @@ package ports
 import (
 	"context"
 	"time"
+
+	"github.com/romeuborges19/mr-fixer/internal/domain"
 )
 
 type WatchedMRRecord struct {
@@ -35,8 +37,9 @@ type StateStore interface {
 	ListWatchedMRs(ctx context.Context) ([]WatchedMRRecord, error)
 	MarkNotesProcessed(ctx context.Context, mrKey string, notes map[string]string) error
 	GetProcessedNoteIDs(ctx context.Context, mrKey string) (map[string]bool, error)
-	GetReviewerStates(ctx context.Context, mrKey string) (map[string]string, error)
-	UpsertReviewerStates(ctx context.Context, mrKey string, states map[string]string) error
+	GetReviewerStates(ctx context.Context, mrKey string) (map[string]domain.ReviewState, error)
+	ReplaceReviewerStates(ctx context.Context, mrKey string, states map[string]domain.ReviewState) error
 	RecordDispatch(ctx context.Context, rec DispatchRecord) error
 	ListRecentDispatches(ctx context.Context, limit int) ([]DispatchRecord, error)
+	PruneClosedMRs(ctx context.Context, updatedBefore time.Time) (int, error)
 }

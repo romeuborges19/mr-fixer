@@ -1,22 +1,29 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/romeuborges19/mr-fixer/internal/domain"
 )
 
 type Config struct {
 	Harness  HarnessConfig  `yaml:"harness"`
 	Forge    ForgeConfig    `yaml:"forge"`
+	Git      GitConfig      `yaml:"git"`
 	Polling  PollingConfig  `yaml:"polling"`
 	Behavior BehaviorConfig `yaml:"behavior"`
 	StateDB  string         `yaml:"state_db"`
+
+	StateRetention time.Duration `yaml:"state_retention"`
 }
 
 type HarnessConfig struct {
@@ -25,10 +32,15 @@ type HarnessConfig struct {
 }
 
 type HerdrConfig struct {
-	HCBin              string        `yaml:"hc_bin"`
-	Template           string        `yaml:"template"`
-	AttachToSpace      bool          `yaml:"attach_to_space"`
-	WorkspaceReconcile time.Duration `yaml:"workspace_reconcile"`
+	HCBin          string        `yaml:"hc_bin"`
+	Template       string        `yaml:"template"`
+	AttachToSpace  bool          `yaml:"attach_to_space"`
+	CommandTimeout time.Duration `yaml:"command_timeout"`
+	SendTimeout    time.Duration `yaml:"send_timeout"`
+}
+
+type GitConfig struct {
+	Timeout time.Duration `yaml:"timeout"`
 }
 
 type ForgeConfig struct {
@@ -39,6 +51,8 @@ type GitLabConfig struct {
 	Hosts                     []GitLabHostConfig `yaml:"hosts"`
 	IgnoredBranches           []string           `yaml:"ignored_branches"`
 	IgnoredAuthors            []string           `yaml:"ignored_authors"`
+	AllowedAuthors            []string           `yaml:"allowed_authors"`
+	MinAuthorAccessLevel      string             `yaml:"min_author_access_level"`
 	IgnoreResolvedDiscussions bool               `yaml:"ignore_resolved_discussions"`
 	RequestTimeout            time.Duration      `yaml:"request_timeout"`
 }
@@ -50,6 +64,7 @@ type GitLabHostConfig struct {
 }
 
 type PollingConfig struct {
+	WorkspaceReconcile  time.Duration `yaml:"workspace_reconcile"`
 	MRDiscoveryInterval time.Duration `yaml:"mr_discovery_interval"`
 	MRWatchInterval     time.Duration `yaml:"mr_watch_interval"`
 	DebounceWindow      time.Duration `yaml:"debounce_window"`
@@ -90,10 +105,11 @@ func Default() Config {
 		Harness: HarnessConfig{
 			Type: "herdr",
 			Herdr: HerdrConfig{
-				HCBin:              "hc",
-				Template:           "mr-fixer",
-				AttachToSpace:      true,
-				WorkspaceReconcile: 15 * time.Second,
+				HCBin:          "hc",
+				Template:       "mr-fixer",
+				AttachToSpace:  true,
+				CommandTimeout: 30 * time.Second,
+				SendTimeout:    2 * time.Minute,
 			},
 		},
 		Forge: ForgeConfig{
@@ -107,11 +123,15 @@ func Default() Config {
 				},
 				IgnoredBranches:           []string{"main", "master", "develop"},
 				IgnoredAuthors:            []string{},
+				AllowedAuthors:            []string{},
+				MinAuthorAccessLevel:      "developer",
 				IgnoreResolvedDiscussions: true,
 				RequestTimeout:            10 * time.Second,
 			},
 		},
+		Git: GitConfig{Timeout: 15 * time.Second},
 		Polling: PollingConfig{
+			WorkspaceReconcile:  15 * time.Second,
 			MRDiscoveryInterval: 60 * time.Second,
 			MRWatchInterval:     25 * time.Second,
 			DebounceWindow:      90 * time.Second,
@@ -124,7 +144,8 @@ func Default() Config {
 			OnlyAuthoredMRs:         true,
 			EnableDesktopNotify:     true,
 		},
-		StateDB: stateDB,
+		StateDB:        stateDB,
+		StateRetention: 30 * 24 * time.Hour,
 	}
 }
 
@@ -146,18 +167,20 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
 
-	cfg.applyEnvOverrides()
+	cfg.expandHomePaths()
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
 }
 
-func (c *Config) applyEnvOverrides() {
+func (c *Config) expandHomePaths() {
 	if c.StateDB != "" && strings.HasPrefix(c.StateDB, "~/") {
 		if home, err := os.UserHomeDir(); err == nil {
 			c.StateDB = filepath.Join(home, c.StateDB[2:])
@@ -181,8 +204,8 @@ func (c Config) Validate() error {
 		if c.Harness.Herdr.Template == "" {
 			return errors.New("harness.herdr.template must not be empty")
 		}
-		if c.Harness.Herdr.WorkspaceReconcile <= 0 {
-			return errors.New("harness.herdr.workspace_reconcile must be positive")
+		if c.Harness.Herdr.CommandTimeout <= 0 || c.Harness.Herdr.SendTimeout <= 0 {
+			return errors.New("harness.herdr.command_timeout and send_timeout must be positive")
 		}
 	}
 	if len(c.Forge.GitLab.Hosts) == 0 {
@@ -193,7 +216,13 @@ func (c Config) Validate() error {
 			return errors.New("forge.gitlab.hosts[].host must not be empty")
 		}
 	}
-	if c.Polling.MRDiscoveryInterval <= 0 || c.Polling.MRWatchInterval <= 0 {
+	if _, ok := domain.ParseAccessLevel(c.Forge.GitLab.MinAuthorAccessLevel); !ok {
+		return fmt.Errorf("invalid forge.gitlab.min_author_access_level: %q", c.Forge.GitLab.MinAuthorAccessLevel)
+	}
+	if c.Git.Timeout <= 0 {
+		return errors.New("git.timeout must be positive")
+	}
+	if c.Polling.WorkspaceReconcile <= 0 || c.Polling.MRDiscoveryInterval <= 0 || c.Polling.MRWatchInterval <= 0 {
 		return errors.New("polling intervals must be positive")
 	}
 	if c.Polling.DebounceWindow < 0 || c.Polling.SubmitGraceWindow < 0 || c.Polling.MaxBatchWait <= 0 {
@@ -201,6 +230,9 @@ func (c Config) Validate() error {
 	}
 	if c.Polling.MaxBatchWait < c.Polling.DebounceWindow {
 		return errors.New("polling.max_batch_wait must be >= polling.debounce_window")
+	}
+	if c.Polling.SubmitGraceWindow > c.Polling.DebounceWindow {
+		return errors.New("polling.submit_grace_window must be <= polling.debounce_window")
 	}
 	switch c.Behavior.OnWorkspaceOpenBacklog {
 	case "process", "ignore_existing":
@@ -210,7 +242,15 @@ func (c Config) Validate() error {
 	if c.StateDB == "" {
 		return errors.New("state_db must not be empty")
 	}
+	if c.StateRetention <= 0 {
+		return errors.New("state_retention must be positive")
+	}
 	return nil
+}
+
+func (g GitLabConfig) MinAuthorLevel() domain.AccessLevel {
+	level, _ := domain.ParseAccessLevel(g.MinAuthorAccessLevel)
+	return level
 }
 
 func (c Config) MarshalYAMLString() (string, error) {

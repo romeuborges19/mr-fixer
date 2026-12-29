@@ -5,15 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/romeuborges19/mr-fixer/internal/config"
 	"github.com/romeuborges19/mr-fixer/internal/domain"
 	"github.com/romeuborges19/mr-fixer/internal/ports"
+)
+
+const (
+	flushInterval = 2 * time.Second
+	stateNotFound = "not_found"
+	maxWatchTick  = 5 * time.Second
 )
 
 type watchedEntry struct {
@@ -21,18 +24,14 @@ type watchedEntry struct {
 	branchKey   string
 	workspace   domain.ResolvedWorkspace
 	initialized bool
+	firstSeen   bool
 	heldReason  string
 	lastPoll    time.Time
-}
-
-type hostBackoff struct {
-	failures  int
-	retryAt   time.Time
-	lastError string
+	unpersisted map[string]string
 }
 
 type Coordinator struct {
-	cfg      config.Config
+	cfg      Config
 	harness  ports.WorkspaceHarness
 	forge    ports.ForgeProvider
 	git      ports.GitInspector
@@ -44,16 +43,18 @@ type Coordinator struct {
 	now      func() time.Time
 
 	ignoredBranches map[string]bool
-	ignoredAuthors  map[string]bool
+	authors         authorPolicy
 
-	openWorkspaces map[string]domain.ResolvedWorkspace
-	watchedMRs     map[string]*watchedEntry
-	lastDiscovery  map[string]time.Time
-	backoffs       map[string]*hostBackoff
+	openWorkspaces  map[string]domain.ResolvedWorkspace
+	watchedMRs      map[string]*watchedEntry
+	lastDiscovery   map[string]time.Time
+	hostBackoff     backoffTracker
+	mrBackoff       backoffTracker
+	workspacesDirty bool
 }
 
 func NewCoordinator(
-	cfg config.Config,
+	cfg Config,
 	harness ports.WorkspaceHarness,
 	forge ports.ForgeProvider,
 	git ports.GitInspector,
@@ -65,34 +66,28 @@ func NewCoordinator(
 	if logger == nil {
 		logger = slog.Default()
 	}
-
-	ignoredBranches := make(map[string]bool, len(cfg.Forge.GitLab.IgnoredBranches))
-	for _, b := range cfg.Forge.GitLab.IgnoredBranches {
-		ignoredBranches[strings.TrimSpace(b)] = true
+	c := &Coordinator{
+		cfg:            cfg,
+		harness:        harness,
+		forge:          forge,
+		git:            git,
+		store:          store,
+		notifier:       notifier,
+		prompt:         prompt,
+		batcher:        NewReviewBatcher(cfg.Batch),
+		logger:         logger,
+		now:            func() time.Time { return time.Now().UTC() },
+		openWorkspaces: make(map[string]domain.ResolvedWorkspace),
+		watchedMRs:     make(map[string]*watchedEntry),
+		lastDiscovery:  make(map[string]time.Time),
 	}
-	ignoredAuthors := make(map[string]bool, len(cfg.Forge.GitLab.IgnoredAuthors))
-	for _, a := range cfg.Forge.GitLab.IgnoredAuthors {
-		ignoredAuthors[strings.ToLower(strings.TrimSpace(a))] = true
+	c.ignoredBranches = c.toSet(cfg.IgnoredBranches, false)
+	c.authors = authorPolicy{
+		ignored:  c.toSet(cfg.IgnoredAuthors, true),
+		allowed:  c.toSet(cfg.AllowedAuthors, true),
+		minLevel: cfg.MinAuthorAccessLevel,
 	}
-
-	return &Coordinator{
-		cfg:             cfg,
-		harness:         harness,
-		forge:           forge,
-		git:             git,
-		store:           store,
-		notifier:        notifier,
-		prompt:          prompt,
-		batcher:         NewReviewBatcher(BatchConfig{DebounceWindow: cfg.Polling.DebounceWindow, SubmitGraceWindow: cfg.Polling.SubmitGraceWindow, MaxBatchWait: cfg.Polling.MaxBatchWait}),
-		logger:          logger,
-		now:             func() time.Time { return time.Now().UTC() },
-		ignoredBranches: ignoredBranches,
-		ignoredAuthors:  ignoredAuthors,
-		openWorkspaces:  make(map[string]domain.ResolvedWorkspace),
-		watchedMRs:      make(map[string]*watchedEntry),
-		lastDiscovery:   make(map[string]time.Time),
-		backoffs:        make(map[string]*hostBackoff),
-	}
+	return c
 }
 
 func (c *Coordinator) Run(ctx context.Context) error {
@@ -101,15 +96,14 @@ func (c *Coordinator) Run(ctx context.Context) error {
 		return fmt.Errorf("subscribe harness events: %w", err)
 	}
 
+	c.pruneState(ctx)
 	c.Step(ctx)
 
-	reconcileTick := time.NewTicker(c.cfg.Harness.Herdr.WorkspaceReconcile)
+	reconcileTick := time.NewTicker(c.cfg.WorkspaceReconcile)
 	defer reconcileTick.Stop()
-
-	watchTick := time.NewTicker(c.watchTickInterval())
+	watchTick := time.NewTicker(min(c.cfg.MRWatchInterval, maxWatchTick))
 	defer watchTick.Stop()
-
-	flushTick := time.NewTicker(2 * time.Second)
+	flushTick := time.NewTicker(flushInterval)
 	defer flushTick.Stop()
 
 	for {
@@ -123,20 +117,22 @@ func (c *Coordinator) Run(ctx context.Context) error {
 			}
 			c.handleHarnessEvent(ctx, ev)
 		case <-reconcileTick.C:
-			c.syncWorkspaces(ctx)
-			c.discoverMRs(ctx)
+			c.refreshWorkspaces(ctx)
 		case <-watchTick.C:
 			c.pollWatchedMRs(ctx)
 			c.flushReadyBatches(ctx)
 		case <-flushTick.C:
+			if c.workspacesDirty {
+				c.refreshWorkspaces(ctx)
+				c.pollWatchedMRs(ctx)
+			}
 			c.flushReadyBatches(ctx)
 		}
 	}
 }
 
 func (c *Coordinator) Step(ctx context.Context) {
-	c.syncWorkspaces(ctx)
-	c.discoverMRs(ctx)
+	c.refreshWorkspaces(ctx)
 	c.pollWatchedMRs(ctx)
 	c.flushReadyBatches(ctx)
 }
@@ -144,16 +140,31 @@ func (c *Coordinator) Step(ctx context.Context) {
 func (c *Coordinator) handleHarnessEvent(ctx context.Context, ev domain.HarnessEvent) {
 	switch ev.Kind {
 	case domain.EventWorkspaceChanged:
-		c.syncWorkspaces(ctx)
-		c.discoverMRs(ctx)
-		c.pollWatchedMRs(ctx)
+		c.workspacesDirty = true
 	case domain.EventAgentStatus:
 		if ev.Status.IsReadyForInput() {
 			c.flushReadyBatches(ctx)
 		}
 	case domain.EventAgentExited:
-		c.syncWorkspaces(ctx)
+		c.workspacesDirty = true
 		c.flushReadyBatches(ctx)
+	}
+}
+
+func (c *Coordinator) refreshWorkspaces(ctx context.Context) {
+	c.workspacesDirty = false
+	c.syncWorkspaces(ctx)
+	c.discoverMRs(ctx)
+}
+
+func (c *Coordinator) pruneState(ctx context.Context) {
+	n, err := c.store.PruneClosedMRs(ctx, c.now().Add(-c.cfg.StateRetention))
+	if err != nil {
+		c.logger.Warn("prune closed MRs failed", "err", err)
+		return
+	}
+	if n > 0 {
+		c.logger.Info("pruned state of closed MRs", "count", n)
 	}
 }
 
@@ -164,24 +175,17 @@ func (c *Coordinator) syncWorkspaces(ctx context.Context) {
 		return
 	}
 
+	previousByCWD := make(map[string]domain.ResolvedWorkspace, len(c.openWorkspaces))
+	for _, ws := range c.openWorkspaces {
+		previousByCWD[ws.Workspace.CWD] = ws
+	}
+
 	next := make(map[string]domain.ResolvedWorkspace)
 	for _, ws := range rawList {
-		wt, err := c.git.Inspect(ctx, ws.CWD)
-		if err != nil {
-			c.logger.Debug("git inspect failed", "cwd", ws.CWD, "err", err)
+		resolved, ok := c.resolveWorkspace(ctx, ws, previousByCWD)
+		if !ok {
 			continue
 		}
-		if wt == nil {
-			continue
-		}
-		if c.ignoredBranches[wt.Branch] {
-			continue
-		}
-		if !c.forge.CanHandle(wt.Remote) {
-			continue
-		}
-
-		resolved := domain.ResolvedWorkspace{Workspace: ws, Worktree: *wt}
 		key := resolved.BranchKey()
 		if existing, ok := next[key]; !ok || (existing.Workspace.WorkspaceID == "" && ws.WorkspaceID != "") {
 			next[key] = resolved
@@ -208,6 +212,19 @@ func (c *Coordinator) syncWorkspaces(ctx context.Context) {
 	c.openWorkspaces = next
 }
 
+func (c *Coordinator) resolveWorkspace(ctx context.Context, ws domain.OpenWorkspace, previousByCWD map[string]domain.ResolvedWorkspace) (domain.ResolvedWorkspace, bool) {
+	wt, err := c.git.Inspect(ctx, ws.CWD)
+	if err != nil {
+		previous, ok := previousByCWD[ws.CWD]
+		c.logger.Debug("git inspect failed; keeping last known state", "cwd", ws.CWD, "known", ok, "err", err)
+		return previous, ok
+	}
+	if wt == nil || c.ignoredBranches[wt.Branch] || !c.forge.CanHandle(wt.Remote) {
+		return domain.ResolvedWorkspace{}, false
+	}
+	return domain.ResolvedWorkspace{Workspace: ws, Worktree: *wt}, true
+}
+
 func (c *Coordinator) discoverMRs(ctx context.Context) {
 	now := c.now()
 	watchedBranches := make(map[string]bool, len(c.watchedMRs))
@@ -216,361 +233,165 @@ func (c *Coordinator) discoverMRs(ctx context.Context) {
 	}
 
 	for branchKey, ws := range c.openWorkspaces {
-		if watchedBranches[branchKey] {
+		host := ws.Worktree.Remote.Host
+		if watchedBranches[branchKey] || c.hostBackoff.active(host, now) {
 			continue
 		}
-		if c.isHostBackedOff(ws.Worktree.Remote.Host, now) {
-			continue
-		}
-		if last, ok := c.lastDiscovery[branchKey]; ok && now.Sub(last) < c.cfg.Polling.MRDiscoveryInterval {
+		if last, ok := c.lastDiscovery[branchKey]; ok && now.Sub(last) < c.cfg.MRDiscoveryInterval {
 			continue
 		}
 
 		c.lastDiscovery[branchKey] = now
-		mr, err := c.forge.FindOpenMR(ctx, ws.Worktree.Remote, ws.Worktree.Branch, c.cfg.Behavior.OnlyAuthoredMRs)
+		mr, err := c.forge.FindOpenMR(ctx, ws.Worktree, c.cfg.OnlyAuthoredMRs)
 		if err != nil {
-			c.recordHostFailure(ws.Worktree.Remote.Host, now, err)
+			if errors.Is(err, ports.ErrForgeUnavailable) {
+				c.backOff(&c.hostBackoff, "host", host, now, err)
+			} else {
+				c.logger.Warn("find open MR failed", "branch", branchKey, "err", err)
+			}
 			continue
 		}
-		c.recordHostSuccess(ws.Worktree.Remote.Host)
+		c.markHostHealthy(host)
 		if mr == nil {
 			continue
 		}
 
 		mrKey := mr.Key.String()
+		if _, already := c.watchedMRs[mrKey]; already {
+			continue
+		}
+		prior, err := c.store.GetWatchedMR(ctx, mrKey)
+		if err != nil {
+			c.logger.Warn("load watched MR failed", "mr", mrKey, "err", err)
+			continue
+		}
 		c.logger.Info("matched open workspace to MR", "mr", mrKey, "branch", mr.SourceBranch, "worktree", ws.Worktree.Root)
 		c.watchedMRs[mrKey] = &watchedEntry{
 			mr:        *mr,
 			branchKey: branchKey,
 			workspace: ws,
+			firstSeen: prior == nil,
 		}
-		_ = c.store.UpsertWatchedMR(ctx, ports.WatchedMRRecord{
-			MRKey:        mrKey,
-			Host:         mr.Key.Host,
-			ProjectPath:  mr.Key.ProjectPath,
-			MRIID:        mr.Key.MRIID,
-			SourceBranch: mr.SourceBranch,
-			LastState:    mr.State,
-			LastHeadSHA:  mr.HeadSHA,
-			UpdatedAt:    now,
-		})
+		c.saveWatchedMR(ctx, *mr, "", nil)
 	}
 }
 
 func (c *Coordinator) pollWatchedMRs(ctx context.Context) {
 	now := c.now()
 	for mrKey, entry := range c.watchedMRs {
-		if c.isHostBackedOff(entry.mr.Key.Host, now) {
+		host := entry.mr.Key.Host
+		if c.hostBackoff.active(host, now) || c.mrBackoff.active(mrKey, now) {
 			continue
 		}
-		if entry.initialized && now.Sub(entry.lastPoll) < c.cfg.Polling.MRWatchInterval {
+		if entry.initialized && now.Sub(entry.lastPoll) < c.cfg.MRWatchInterval {
 			continue
 		}
 
 		entry.lastPoll = now
 		snap, err := c.forge.FetchReviewSnapshot(ctx, entry.mr)
 		if err != nil {
-			c.recordHostFailure(entry.mr.Key.Host, now, err)
+			c.handlePollError(ctx, mrKey, entry, now, err)
 			continue
 		}
-		c.recordHostSuccess(entry.mr.Key.Host)
+		c.markHostHealthy(host)
+		c.mrBackoff.succeed(mrKey)
 
 		entry.mr = snap.MR
-		_ = c.store.UpsertWatchedMR(ctx, ports.WatchedMRRecord{
-			MRKey:        mrKey,
-			Host:         snap.MR.Key.Host,
-			ProjectPath:  snap.MR.Key.ProjectPath,
-			MRIID:        snap.MR.Key.MRIID,
-			SourceBranch: snap.MR.SourceBranch,
-			LastState:    snap.MR.State,
-			LastHeadSHA:  snap.MR.HeadSHA,
-			UpdatedAt:    now,
-		})
-
-		if snap.MR.State != "opened" {
-			c.handleMRClosed(ctx, entry, snap.MR.State)
-			delete(c.watchedMRs, mrKey)
-			c.batcher.Delete(mrKey)
+		if snap.MR.State != domain.MRStateOpened {
+			c.stopWatching(ctx, mrKey, entry, snap.MR.State)
 			continue
 		}
+		c.saveWatchedMR(ctx, snap.MR, "", nil)
+		c.observeSnapshot(ctx, mrKey, entry, snap, now)
+	}
+}
 
-		prevStates, err := c.store.GetReviewerStates(ctx, mrKey)
-		if err != nil {
-			c.logger.Warn("load reviewer states failed", "mr", mrKey, "err", err)
-			continue
+func (c *Coordinator) handlePollError(ctx context.Context, mrKey string, entry *watchedEntry, now time.Time, err error) {
+	switch {
+	case errors.Is(err, ports.ErrForgeUnavailable):
+		c.backOff(&c.hostBackoff, "host", entry.mr.Key.Host, now, err)
+	case errors.Is(err, ports.ErrMRNotFound):
+		c.stopWatching(ctx, mrKey, entry, stateNotFound)
+	default:
+		c.backOff(&c.mrBackoff, "merge_request", mrKey, now, err)
+	}
+}
+
+func (c *Coordinator) observeSnapshot(ctx context.Context, mrKey string, entry *watchedEntry, snap *domain.ReviewSnapshot, now time.Time) {
+	c.retryUnpersisted(ctx, mrKey, entry)
+
+	prevStates, err := c.store.GetReviewerStates(ctx, mrKey)
+	if err != nil {
+		c.logger.Warn("load reviewer states failed", "mr", mrKey, "err", err)
+		return
+	}
+	reviewSubmitted := c.detectReviewSubmission(prevStates, snap.ReviewerStates)
+	if err := c.store.ReplaceReviewerStates(ctx, mrKey, snap.ReviewerStates); err != nil {
+		c.logger.Warn("save reviewer states failed", "mr", mrKey, "err", err)
+	}
+
+	processed, err := c.store.GetProcessedNoteIDs(ctx, mrKey)
+	if err != nil {
+		c.logger.Warn("load processed notes failed", "mr", mrKey, "err", err)
+		return
+	}
+	for noteID := range entry.unpersisted {
+		processed[noteID] = true
+	}
+	actionable := c.filterActionableNotes(snap, processed)
+
+	isFirstPoll := !entry.initialized
+	if isFirstPoll && entry.firstSeen && c.cfg.IgnoreExistingBacklog {
+		if err := c.store.MarkNotesProcessed(ctx, mrKey, actionable); err != nil {
+			c.logger.Warn("ignore existing backlog failed; retrying next poll", "mr", mrKey, "err", err)
+			return
 		}
-		reviewSubmitted := c.detectReviewSubmission(prevStates, snap.ReviewerStates)
-		_ = c.store.UpsertReviewerStates(ctx, mrKey, snap.ReviewerStates)
-
-		processed, err := c.store.GetProcessedNoteIDs(ctx, mrKey)
-		if err != nil {
-			c.logger.Warn("load processed notes failed", "mr", mrKey, "err", err)
-			continue
-		}
-		actionable := c.filterActionableNotes(snap, processed)
-
-		isFirstPoll := !entry.initialized
 		entry.initialized = true
-
-		if isFirstPoll && c.cfg.Behavior.OnWorkspaceOpenBacklog == "ignore_existing" {
-			if len(actionable) > 0 {
-				_ = c.store.MarkNotesProcessed(ctx, mrKey, actionable)
-			}
-			continue
-		}
-
-		c.batcher.Observe(now, mrKey, snap, actionable, reviewSubmitted, isFirstPoll && len(actionable) > 0)
+		entry.firstSeen = false
+		return
 	}
+	entry.initialized = true
+	c.batcher.Observe(now, mrKey, snap, actionable, reviewSubmitted, isFirstPoll && len(actionable) > 0)
 }
 
-func (c *Coordinator) flushReadyBatches(ctx context.Context) {
-	now := c.now()
-	for _, mrKey := range c.batcher.ReadyKeys(now) {
-		entry, ok := c.watchedMRs[mrKey]
-		if !ok {
-			c.batcher.Delete(mrKey)
-			continue
-		}
-		if entry.heldReason == "uncertain" {
-			continue
-		}
-		pending, ok := c.batcher.Get(mrKey)
-		if !ok {
-			continue
-		}
-		c.dispatchBatch(ctx, entry, pending)
+func (c *Coordinator) retryUnpersisted(ctx context.Context, mrKey string, entry *watchedEntry) {
+	if len(entry.unpersisted) == 0 {
+		return
 	}
+	if err := c.store.MarkNotesProcessed(ctx, mrKey, entry.unpersisted); err != nil {
+		c.logger.Warn("persist processed notes failed again", "mr", mrKey, "err", err)
+		return
+	}
+	entry.unpersisted = nil
 }
 
-func (c *Coordinator) dispatchBatch(ctx context.Context, entry *watchedEntry, pending *PendingBatch) {
-	mrKey := entry.mr.Key.String()
-
-	wt, err := c.git.Inspect(ctx, entry.workspace.Worktree.Root)
-	if err != nil || wt == nil || wt.Branch != entry.mr.SourceBranch {
-		c.logger.Info("skipping dispatch because workspace branch changed or disappeared", "mr", mrKey, "expected_branch", entry.mr.SourceBranch)
-		return
-	}
-	entry.workspace.Worktree = *wt
-
-	fixer, err := c.findMatchingFixer(ctx, entry.mr.Key, wt.Root)
-	if err != nil {
-		c.logger.Warn("find fixer failed", "mr", mrKey, "err", err)
-		return
-	}
-
-	batch := c.buildReviewBatch(entry, pending, wt, fixer != nil)
-	noteIDs := c.sortedNoteIDs(pending.Notes)
-
-	if fixer != nil {
-		promptText, err := c.prompt.Render(batch)
-		if err != nil {
-			c.logger.Error("render follow-up prompt failed", "mr", mrKey, "err", err)
-			return
-		}
-		err = c.harness.SendMessage(ctx, fixer.ID, promptText)
-		if err == nil {
-			entry.heldReason = ""
-			c.recordDeliverySuccess(ctx, entry, fixer.ID, pending.Notes, noteIDs, "sent", false)
-			return
-		}
-		if errors.Is(err, ports.ErrAgentBusy) {
-			c.logger.Debug("fixer is busy; keeping review queued", "mr", mrKey, "agent", fixer.ID)
-			return
-		}
-		if errors.Is(err, ports.ErrAgentBlocked) {
-			c.holdAndNotify(ctx, entry, "blocked", "MR Fixer Blocked", fmt.Sprintf("Fixer %s for MR !%d is waiting for user input.", fixer.ID, entry.mr.Key.MRIID))
-			return
-		}
-		if errors.Is(err, ports.ErrDeliveryUncertain) {
-			_ = c.store.RecordDispatch(ctx, ports.DispatchRecord{MRKey: mrKey, AgentID: fixer.ID, NoteIDs: noteIDs, Status: "uncertain", ErrorText: err.Error()})
-			c.holdAndNotify(ctx, entry, "uncertain", "MR Fixer Delivery Uncertain", fmt.Sprintf("Check fixer %s for MR !%d: %v", fixer.ID, entry.mr.Key.MRIID, err))
-			return
-		}
-		if !errors.Is(err, ports.ErrAgentGone) {
-			c.logger.Warn("send to fixer failed", "mr", mrKey, "agent", fixer.ID, "err", err)
-			return
+func (c *Coordinator) stopWatching(ctx context.Context, mrKey string, entry *watchedEntry, state string) {
+	c.logger.Info("MR is no longer open; stopping watch", "mr", mrKey, "state", state)
+	fixer, err := c.harness.FindFixer(ctx, entry.mr.Key)
+	switch {
+	case err != nil:
+		c.logger.Warn("find fixer of closed MR failed", "mr", mrKey, "err", err)
+	case fixer != nil && fixer.Alive:
+		if err := c.harness.UpdateLabels(ctx, fixer.ID, map[string]string{"mr.state": state}); err != nil {
+			c.logger.Warn("label fixer of closed MR failed", "mr", mrKey, "agent", fixer.ID, "err", err)
 		}
 	}
-
-	if wt.Dirty {
-		if c.cfg.Behavior.RequireCleanTreeOnSpawn {
-			c.holdAndNotify(ctx, entry, "dirty_tree", "MR Fixer Waiting for Clean Worktree", fmt.Sprintf("MR !%d (%s) has a review ready, but %s has uncommitted changes.", entry.mr.Key.MRIID, entry.mr.SourceBranch, wt.Root))
-			return
-		}
-		batch.DirtyBeforeSpawn = true
-	}
-
-	batch.IsFollowUp = false
-	promptText, err := c.prompt.Render(batch)
-	if err != nil {
-		c.logger.Error("render initial prompt failed", "mr", mrKey, "err", err)
-		return
-	}
-
-	req := domain.SpawnRequest{
-		Key:         entry.mr.Key,
-		Name:        fmt.Sprintf("mr-fix-%d", entry.mr.Key.MRIID),
-		CWD:         wt.Root,
-		WorkspaceID: entry.workspace.Workspace.WorkspaceID,
-		Template:    c.cfg.Harness.Herdr.Template,
-		InitialMsg:  promptText,
-		Labels: map[string]string{
-			"mr.project": entry.mr.Key.ProjectPath,
-			"mr.iid":     strconv.Itoa(entry.mr.Key.MRIID),
-			"mr.branch":  entry.mr.SourceBranch,
-			"mr.state":   entry.mr.State,
-		},
-	}
-
-	sess, err := c.harness.SpawnFixer(ctx, req)
-	if err != nil {
-		agentID := ""
-		if sess != nil {
-			agentID = sess.ID
-			now := c.now()
-			_ = c.store.UpsertWatchedMR(ctx, ports.WatchedMRRecord{
-				MRKey:          mrKey,
-				Host:           entry.mr.Key.Host,
-				ProjectPath:    entry.mr.Key.ProjectPath,
-				MRIID:          entry.mr.Key.MRIID,
-				SourceBranch:   entry.mr.SourceBranch,
-				LastState:      entry.mr.State,
-				LastHeadSHA:    entry.mr.HeadSHA,
-				FixerAgentID:   agentID,
-				FixerSpawnedAt: &now,
-				UpdatedAt:      now,
-			})
-		}
-		if errors.Is(err, ports.ErrDeliveryUncertain) {
-			_ = c.store.RecordDispatch(ctx, ports.DispatchRecord{MRKey: mrKey, AgentID: agentID, NoteIDs: noteIDs, Status: "uncertain", ErrorText: err.Error()})
-			c.holdAndNotify(ctx, entry, "uncertain", "MR Fixer Needs Attention", fmt.Sprintf("Spawned fixer %s for MR !%d, but initial message was not confirmed sent.", agentID, entry.mr.Key.MRIID))
-			return
-		}
-		c.logger.Warn("spawn fixer failed", "mr", mrKey, "err", err)
-		return
-	}
-
-	entry.heldReason = ""
-	c.recordDeliverySuccess(ctx, entry, sess.ID, pending.Notes, noteIDs, "spawned", true)
-}
-
-func (c *Coordinator) recordDeliverySuccess(
-	ctx context.Context,
-	entry *watchedEntry,
-	agentID string,
-	notes map[string]string,
-	noteIDs []string,
-	status string,
-	spawned bool,
-) {
-	mrKey := entry.mr.Key.String()
-	now := c.now()
-	if err := c.store.MarkNotesProcessed(ctx, mrKey, notes); err != nil {
-		c.logger.Error("mark notes processed failed", "mr", mrKey, "err", err)
-	}
-	rec := ports.WatchedMRRecord{
-		MRKey:        mrKey,
-		Host:         entry.mr.Key.Host,
-		ProjectPath:  entry.mr.Key.ProjectPath,
-		MRIID:        entry.mr.Key.MRIID,
-		SourceBranch: entry.mr.SourceBranch,
-		LastState:    entry.mr.State,
-		LastHeadSHA:  entry.mr.HeadSHA,
-		FixerAgentID: agentID,
-		UpdatedAt:    now,
-	}
-	if spawned {
-		rec.FixerSpawnedAt = &now
-	}
-	_ = c.store.UpsertWatchedMR(ctx, rec)
-	_ = c.store.RecordDispatch(ctx, ports.DispatchRecord{
-		MRKey:     mrKey,
-		AgentID:   agentID,
-		NoteIDs:   noteIDs,
-		Status:    status,
-		CreatedAt: now,
-	})
+	mr := entry.mr
+	mr.State = state
+	c.saveWatchedMR(ctx, mr, "", nil)
+	delete(c.watchedMRs, mrKey)
 	c.batcher.Delete(mrKey)
-	c.logger.Info("dispatched review batch", "mr", mrKey, "agent", agentID, "status", status, "notes", len(noteIDs))
-}
-
-func (c *Coordinator) findMatchingFixer(ctx context.Context, key domain.FixerKey, worktreeRoot string) (*domain.AgentSession, error) {
-	sess, err := c.harness.FindFixer(ctx, key)
-	if err != nil || sess == nil || !sess.Alive {
-		return nil, err
-	}
-	if sess.CWD != "" && worktreeRoot != "" {
-		if !c.isSameOrSubpath(worktreeRoot, sess.CWD) {
-			return nil, nil
-		}
-	}
-	return sess, nil
-}
-
-func (c *Coordinator) isSameOrSubpath(root string, candidate string) bool {
-	cleanRoot := filepath.Clean(root)
-	cleanCand := filepath.Clean(candidate)
-	if cleanRoot == cleanCand {
-		return true
-	}
-	rel, err := filepath.Rel(cleanRoot, cleanCand)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-func (c *Coordinator) buildReviewBatch(entry *watchedEntry, pending *PendingBatch, wt *domain.GitWorktree, isFollowUp bool) domain.ReviewBatch {
-	affectedDiscs := make(map[string]bool, len(pending.Notes))
-	newNoteIDs := make(map[string]bool, len(pending.Notes))
-	for noteID, discID := range pending.Notes {
-		newNoteIDs[noteID] = true
-		affectedDiscs[discID] = true
-	}
-
-	var discs []domain.Discussion
-	if pending.Snapshot != nil {
-		for _, d := range pending.Snapshot.Discussions {
-			if affectedDiscs[d.ID] {
-				discs = append(discs, d)
-			}
-		}
-	}
-
-	var states map[string]string
-	if pending.Snapshot != nil {
-		states = pending.Snapshot.ReviewerStates
-	}
-
-	return domain.ReviewBatch{
-		MR:             entry.mr,
-		Worktree:       *wt,
-		WorkspaceID:    entry.workspace.Workspace.WorkspaceID,
-		Discussions:    discs,
-		NewNoteIDs:     newNoteIDs,
-		ReviewerStates: states,
-		TriggerReason:  pending.TriggerReason,
-		IsFollowUp:     isFollowUp,
-	}
+	c.mrBackoff.succeed(mrKey)
 }
 
 func (c *Coordinator) filterActionableNotes(snap *domain.ReviewSnapshot, processed map[string]bool) map[string]string {
 	out := make(map[string]string)
 	for _, disc := range snap.Discussions {
-		if c.cfg.Forge.GitLab.IgnoreResolvedDiscussions && disc.Resolved {
+		if c.cfg.IgnoreResolvedDiscussions && disc.Resolved {
 			continue
 		}
 		for _, note := range disc.Notes {
-			if note.System {
-				continue
-			}
-			if processed[note.ID] {
-				continue
-			}
-			if snap.CurrentUser != "" && strings.EqualFold(note.Author, snap.CurrentUser) {
-				continue
-			}
-			if c.ignoredAuthors[strings.ToLower(note.Author)] {
+			if note.System || processed[note.ID] || !c.authors.trusts(note, snap.CurrentUser) {
 				continue
 			}
 			out[note.ID] = disc.ID
@@ -579,24 +400,58 @@ func (c *Coordinator) filterActionableNotes(snap *domain.ReviewSnapshot, process
 	return out
 }
 
-func (c *Coordinator) detectReviewSubmission(prev map[string]string, curr map[string]string) bool {
+func (c *Coordinator) detectReviewSubmission(prev map[string]domain.ReviewState, curr map[string]domain.ReviewState) bool {
 	for user, state := range curr {
-		upper := strings.ToUpper(state)
-		if upper != "REQUESTED_CHANGES" && upper != "REVIEWED" {
-			continue
-		}
-		if strings.ToUpper(prev[user]) != upper {
+		if state.IsSubmitted() && prev[user] != state {
 			return true
 		}
 	}
 	return false
 }
 
-func (c *Coordinator) handleMRClosed(ctx context.Context, entry *watchedEntry, state string) {
-	c.logger.Info("MR is no longer open; stopping watch", "mr", entry.mr.Key.String(), "state", state)
-	fixer, err := c.harness.FindFixer(ctx, entry.mr.Key)
-	if err == nil && fixer != nil && fixer.Alive {
-		_ = c.harness.UpdateLabels(ctx, fixer.ID, map[string]string{"mr.state": state})
+func (c *Coordinator) backOff(tracker *backoffTracker, scope string, key string, now time.Time, err error) {
+	delay, changed := tracker.fail(key, now, err)
+	if changed {
+		c.logger.Warn("forge request failed; backing off", "scope", scope, "key", key, "retry_in", delay, "err", err)
+	}
+}
+
+func (c *Coordinator) markHostHealthy(host string) {
+	if c.hostBackoff.succeed(host) {
+		c.logger.Info("forge host connectivity restored", "host", host)
+	}
+}
+
+func (c *Coordinator) saveWatchedMR(ctx context.Context, mr domain.MergeRequest, fixerAgentID string, fixerSpawnedAt *time.Time) {
+	err := c.store.UpsertWatchedMR(ctx, ports.WatchedMRRecord{
+		MRKey:          mr.Key.String(),
+		Host:           mr.Key.Host,
+		ProjectPath:    mr.Key.ProjectPath,
+		MRIID:          mr.Key.MRIID,
+		SourceBranch:   mr.SourceBranch,
+		LastState:      mr.State,
+		LastHeadSHA:    mr.HeadSHA,
+		FixerAgentID:   fixerAgentID,
+		FixerSpawnedAt: fixerSpawnedAt,
+		UpdatedAt:      c.now(),
+	})
+	if err != nil {
+		c.logger.Warn("save watched MR failed", "mr", mr.Key.String(), "err", err)
+	}
+}
+
+func (c *Coordinator) recordDispatch(ctx context.Context, rec ports.DispatchRecord) {
+	if err := c.store.RecordDispatch(ctx, rec); err != nil {
+		c.logger.Warn("record dispatch failed", "mr", rec.MRKey, "status", rec.Status, "err", err)
+	}
+}
+
+func (c *Coordinator) notify(ctx context.Context, title string, body string) {
+	if c.notifier == nil {
+		return
+	}
+	if err := c.notifier.Notify(ctx, title, body); err != nil {
+		c.logger.Warn("desktop notification failed", "title", title, "err", err)
 	}
 }
 
@@ -606,36 +461,7 @@ func (c *Coordinator) holdAndNotify(ctx context.Context, entry *watchedEntry, re
 	}
 	entry.heldReason = reason
 	c.logger.Warn(title, "mr", entry.mr.Key.String(), "reason", reason, "detail", body)
-	if c.notifier != nil {
-		_ = c.notifier.Notify(ctx, title, body)
-	}
-}
-
-func (c *Coordinator) isHostBackedOff(host string, now time.Time) bool {
-	b, ok := c.backoffs[host]
-	return ok && now.Before(b.retryAt)
-}
-
-func (c *Coordinator) recordHostFailure(host string, now time.Time, err error) {
-	b, ok := c.backoffs[host]
-	if !ok {
-		b = &hostBackoff{}
-		c.backoffs[host] = b
-	}
-	b.failures++
-	delay := min(time.Duration(1<<min(b.failures-1, 5))*10*time.Second, 5*time.Minute)
-	b.retryAt = now.Add(delay)
-	if b.lastError != err.Error() || b.failures == 1 {
-		c.logger.Warn("forge request failed; backing off host", "host", host, "retry_in", delay, "err", err)
-		b.lastError = err.Error()
-	}
-}
-
-func (c *Coordinator) recordHostSuccess(host string) {
-	if b, ok := c.backoffs[host]; ok && b.failures > 0 {
-		c.logger.Info("forge host connectivity restored", "host", host)
-	}
-	delete(c.backoffs, host)
+	c.notify(ctx, title, body)
 }
 
 func (c *Coordinator) sortedNoteIDs(notes map[string]string) []string {
@@ -647,9 +473,16 @@ func (c *Coordinator) sortedNoteIDs(notes map[string]string) []string {
 	return ids
 }
 
-func (c *Coordinator) watchTickInterval() time.Duration {
-	if c.cfg.Polling.MRWatchInterval < 5*time.Second {
-		return c.cfg.Polling.MRWatchInterval
+func (c *Coordinator) toSet(values []string, lower bool) map[string]bool {
+	set := make(map[string]bool, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if lower {
+			v = strings.ToLower(v)
+		}
+		if v != "" {
+			set[v] = true
+		}
 	}
-	return 5 * time.Second
+	return set
 }

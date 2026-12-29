@@ -1,22 +1,25 @@
 package gitlocal
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/romeuborges19/mr-fixer/internal/domain"
+	"github.com/romeuborges19/mr-fixer/internal/ports"
 )
 
 type Inspector struct {
-	GitBin string
+	GitBin  string
+	Timeout time.Duration
 }
 
-func NewInspector() *Inspector {
-	return &Inspector{GitBin: "git"}
+func NewInspector(timeout time.Duration) *Inspector {
+	return &Inspector{GitBin: "git", Timeout: timeout}
 }
 
 func (g *Inspector) Inspect(ctx context.Context, dir string) (*domain.GitWorktree, error) {
@@ -24,90 +27,106 @@ func (g *Inspector) Inspect(ctx context.Context, dir string) (*domain.GitWorktre
 		return nil, nil
 	}
 
-	root, ok, err := g.runGitOptional(ctx, dir, "rev-parse", "--show-toplevel")
+	root, exitErr, err := g.runGit(ctx, dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return nil, err
 	}
-	if !ok || root == "" {
+	if exitErr != nil || root == "" {
 		return nil, nil
 	}
 
-	branch, ok, err := g.runGitOptional(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, exitErr, err := g.runGit(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return nil, err
 	}
-	if !ok || branch == "" {
+	if exitErr != nil || branch == "" {
 		return nil, nil
 	}
 
-	rawRemote, ok, err := g.runGitOptional(ctx, root, "remote", "get-url", "origin")
+	remote, err := g.remote(ctx, root, "origin")
 	if err != nil {
 		return nil, err
 	}
-	if !ok || rawRemote == "" {
+	if remote == nil {
 		return nil, nil
 	}
 
-	remote, err := ParseRemoteURL(rawRemote)
-	if err != nil {
-		return nil, nil
-	}
-
-	headSHA, _, err := g.runGitOptional(ctx, root, "rev-parse", "HEAD")
+	upstream, err := g.remote(ctx, root, "upstream")
 	if err != nil {
 		return nil, err
 	}
 
-	statusOut, err := g.runGit(ctx, root, "status", "--porcelain")
+	headSHA, exitErr, err := g.runGit(ctx, root, "rev-parse", "HEAD")
 	if err != nil {
 		return nil, err
 	}
-	trimmedStatus := strings.TrimSpace(statusOut)
+	if exitErr != nil {
+		headSHA = ""
+	}
+
+	status, exitErr, err := g.runGit(ctx, root, "status", "--porcelain")
+	if err != nil {
+		return nil, err
+	}
+	if exitErr != nil {
+		return nil, fmt.Errorf("git status in %s: %w: %s", root, exitErr, strings.TrimSpace(string(exitErr.Stderr)))
+	}
 
 	return &domain.GitWorktree{
-		Root:         root,
-		Branch:       branch,
-		HeadSHA:      headSHA,
-		Dirty:        trimmedStatus != "",
-		DirtySummary: trimmedStatus,
-		Remote:       remote,
+		Root:     root,
+		Branch:   branch,
+		HeadSHA:  headSHA,
+		Dirty:    status != "",
+		Remote:   *remote,
+		Upstream: upstream,
 	}, nil
 }
 
-func (g *Inspector) runGit(ctx context.Context, dir string, args ...string) (string, error) {
-	bin := g.GitBin
-	if bin == "" {
-		bin = "git"
+func (g *Inspector) Diagnose(ctx context.Context) []ports.Diagnostic {
+	version, exitErr, err := g.runGit(ctx, ".", "--version")
+	if err == nil && exitErr != nil {
+		err = fmt.Errorf("git --version: %w: %s", exitErr, strings.TrimSpace(string(exitErr.Stderr)))
 	}
-	fullArgs := append([]string{"-C", dir}, args...)
-	cmd := exec.CommandContext(ctx, bin, fullArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s in %s: %w: %s", strings.Join(args, " "), dir, err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.String(), nil
+	return []ports.Diagnostic{{Name: "git", Detail: version, Err: err}}
 }
 
-func (g *Inspector) runGitOptional(ctx context.Context, dir string, args ...string) (string, bool, error) {
+func (g *Inspector) remote(ctx context.Context, root, name string) (*domain.RepoRemote, error) {
+	raw, exitErr, err := g.runGit(ctx, root, "remote", "get-url", name)
+	if err != nil {
+		return nil, err
+	}
+	if exitErr != nil {
+		return nil, nil
+	}
+	remote, err := ParseRemoteURL(raw)
+	if err != nil {
+		return nil, nil
+	}
+	return &remote, nil
+}
+
+func (g *Inspector) runGit(ctx context.Context, dir string, args ...string) (string, *exec.ExitError, error) {
 	bin := g.GitBin
 	if bin == "" {
 		bin = "git"
 	}
-	fullArgs := append([]string{"-C", dir}, args...)
-	cmd := exec.CommandContext(ctx, bin, fullArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	if err != nil {
-		if _, ok := err.(*exec.ExitError); ok {
-			return "", false, nil
-		}
-		return "", false, fmt.Errorf("git %s in %s: %w", strings.Join(args, " "), dir, err)
+	ctx, cancel := context.WithTimeout(ctx, g.Timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, bin, append([]string{"-C", dir}, args...)...)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err == nil {
+		return strings.TrimSpace(string(out)), nil, nil
 	}
-	return strings.TrimSpace(stdout.String()), true, nil
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", nil, fmt.Errorf("git %s in %s: %w", strings.Join(args, " "), dir, ctxErr)
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.Exited() {
+		return "", exitErr, nil
+	}
+	return "", nil, fmt.Errorf("git %s in %s: %w", strings.Join(args, " "), dir, err)
 }
 
 func ParseRemoteURL(raw string) (domain.RepoRemote, error) {

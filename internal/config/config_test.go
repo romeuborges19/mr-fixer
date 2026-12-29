@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/romeuborges19/mr-fixer/internal/domain"
 )
 
 func TestDefaultConfigIsValid(t *testing.T) {
@@ -48,6 +50,43 @@ behavior:
 	}
 	if cfg.Harness.Type != "herdr" {
 		t.Fatalf("expected harness.type preserved as herdr, got %q", cfg.Harness.Type)
+	}
+}
+
+func TestLoadRejectsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("harness:\n  herdr:\n    workspace_reconcile: 15s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected unknown field error")
+	}
+}
+
+func TestLoadRejectsInvalidAccessLevel(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("forge:\n  gitlab:\n    min_author_access_level: admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(cfgPath); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestLoadAcceptsEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("expected defaults for an empty file, got %v", err)
+	}
+	if cfg.Forge.GitLab.MinAuthorLevel() != domain.AccessLevelDeveloper {
+		t.Fatalf("expected developer default, got %v", cfg.Forge.GitLab.MinAuthorLevel())
 	}
 }
 
